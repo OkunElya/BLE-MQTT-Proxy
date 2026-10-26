@@ -1,5 +1,5 @@
 import asyncio
-from bleak import BleakClient, exc
+from bleak import BleakClient, BleakScanner, exc
 import bleak
 import json
 import logging
@@ -228,8 +228,11 @@ class Characteristics:
             value = await self._parent_link._parent_link.ble_client.read_gatt_char(
                 self._char_obj
             )
-        except:
+        except Exception as e:
             # lost connection to device
+            self.logger.info(
+                f"Failed to read {self.name} from {self._parent_link._parent_link.name}, assuming disconnected: {e!r}"
+            )
             self._parent_link._parent_link.is_connected = False
             return
         await self.load_value(value)
@@ -264,6 +267,11 @@ class Characteristics:
 
         if self.write_as is not None:
             value = bytes(await self.write_as(value))
+
+        if self._char_obj is None or not self._parent_link._parent_link.is_connected:
+            raise RuntimeError(
+                f"Can't write to characteristic {self.name} (device not connected)"
+            )
 
         if not "write" in self._char_obj.properties:
             raise PermissionError(
@@ -380,11 +388,8 @@ class BleDevice:
         self.is_connected = False
         self.has_connected_previously = False
 
-        self.ble_client = BleakClient(
-            self.address,
-            self.device_disconnect_callback,
-            winrt=dict(use_cached_services=False),
-        )
+        # created on every reconnect in check_connection, see comment there
+        self.ble_client: BleakClient | None = None
 
     def __getattr__(self, name) -> Service:
         if name in self.services.keys():
@@ -408,9 +413,12 @@ class BleDevice:
         pass
 
     def device_disconnect_callback(self, client):
+        if client is not self.ble_client:
+            # late callback from a client that was already replaced
+            return
         self.logger.info(f"lost connection to {self.name}")
 
-        self.is_connected = self.ble_client.is_connected
+        self.is_connected = False
 
         async def notify_disconnect():
             for msg in self.disconnect_notification_messages:
@@ -422,7 +430,25 @@ class BleDevice:
     async def check_connection(self):
         while not self.is_connected:
             try:
-                await self.ble_client.disconnect()
+                if self.ble_client is not None:
+                    await self.ble_client.disconnect()
+
+                # BleakClient caches the BlueZ object path after the first connect and
+                # never scans again, but BlueZ removes unpaired devices ~30s after they
+                # disconnect (TemporaryTimeout), so a reused client fails forever with
+                # BleakDeviceNotFoundError. Scan and build a fresh client every attempt.
+                device = await BleakScanner.find_device_by_address(
+                    self.address, timeout=10.0
+                )
+                if device is None:
+                    raise exc.BleakDeviceNotFoundError(
+                        self.address, f"Device {self.name} ({self.address}) not found in scan"
+                    )
+                self.ble_client = BleakClient(
+                    device,
+                    self.device_disconnect_callback,
+                    winrt=dict(use_cached_services=False),
+                )
                 await self.ble_client.connect()
                 for service_name, service in self.services.items():
                     service._service_obj = self.ble_client.services.get_service(
@@ -466,8 +492,9 @@ class BleDevice:
                 if self.is_connected:
                     await self.device_connect_callback()
                     break
-            except:
-                self.is_connected = self.ble_client.is_connected
+            except Exception as e:
+                self.logger.warning(f"Failed to connect to {self.name}: {e!r}")
+                self.is_connected = False
             await asyncio.sleep(self.reconnect_interval)
 
     async def read_values_loop(self):
